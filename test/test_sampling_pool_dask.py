@@ -1,4 +1,7 @@
+import os
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -33,7 +36,8 @@ class DaskSimulation(Simulation):
         return LevelSimulation(config_dict=config, task_size=0.0, need_sample_workspace=self.need_workspace)
 
     @staticmethod
-    def calculate(config, seed):
+    def calculate(config, sample_input):
+        seed, = sample_input
         if config["sleep"]:
             time.sleep(config["sleep"])
         if config["fail"]:
@@ -164,3 +168,116 @@ def test_dask_pool_reports_failed_samples(dask_client):
 
     assert len(storage._failed[0]) == 3
     assert all("sample failure" in err_msg for _, err_msg in storage._failed[0])
+
+
+class InlineClient:
+    """Exercise Dask submission and collection without sharing cwd across threads."""
+
+    def submit(self, function, *args, **kwargs):
+        from concurrent.futures import Future
+
+        future = Future()
+        try:
+            future.set_result(function(*args))
+        except Exception as error:
+            future.set_exception(error)
+        future.release = lambda: None
+        return future
+
+
+@pytest.mark.parametrize(
+    ("sample_index", "debug", "clean", "failure", "archive"),
+    [
+        (0, False, True, None, "several_successful"),
+        (5, False, True, None, None),
+        (5, True, True, None, ""),
+        (5, False, False, None, ""),
+        (5, True, True, "calculation", "failed"),
+        (5, False, True, "setup", None),
+    ],
+)
+def test_worker_workspace_lifecycle(tmp_path, monkeypatch, sample_index, debug, clean, failure, archive):
+    """Resolve, stage, and retain each workspace on its worker and restore its cwd."""
+
+    driver = tmp_path / "driver"
+    driver.mkdir()
+    worker = tmp_path / "worker"
+    output = worker / "output"
+    common_file = tmp_path / "common.txt"
+    common_file.write_text("input")
+
+    sample_id = f"L00_S{sample_index:07d}"
+    sample_dir = output / sample_id
+    if failure == "setup":
+        output.mkdir(parents=True)
+        sample_dir.touch()
+
+    def calculate(config, sample_input):
+        assert Path.cwd() == sample_dir
+        assert Path("common.txt").read_text() == "input"
+        Path("sample.txt").write_text("result")
+        if failure == "calculation":
+            raise ValueError("original calculation error")
+        return 1, 0
+
+    monkeypatch.setattr(distributed, "fire_and_forget", lambda future: None)
+    monkeypatch.setenv("MLMC_TEST_WORK_DIR", str(driver))
+    pool = SamplingPoolDask(
+        InlineClient(), work_dir=str(driver), debug=debug, clean=clean,
+        worker_work_dir=lambda: Path(os.environ["MLMC_TEST_WORK_DIR"]),
+    )
+    monkeypatch.setenv("MLMC_TEST_WORK_DIR", str(worker))
+    level = LevelSimulation({}, common_files=[str(common_file)], need_sample_workspace=True)
+    level._calculate = calculate
+    level._level_id = 0
+
+    original_cwd = Path.cwd()
+    pool.schedule_sample((sample_id, 1), level)
+    successful, failed, running, _ = pool.get_finished()
+    assert Path.cwd() == original_cwd
+    assert not list(driver.rglob(sample_id))
+    assert running == 0
+    if failure is None:
+        assert successful == {0: [(sample_id, (1, 0))]}
+        assert failed == {}
+    else:
+        assert successful == {}
+        [(failed_id, error)] = failed[0]
+        assert failed_id == sample_id
+        if failure == "calculation":
+            assert "original calculation error" in error
+        if failure == "setup":
+            assert str(sample_dir) in error
+
+    if archive is None:
+        assert not any(path.is_dir() for path in output.rglob(sample_id))
+    else:
+        retained = output / archive / sample_id
+        assert retained.is_dir()
+        assert (retained / "sample.txt").is_file()
+
+
+def test_worker_work_dir_with_dask_process(tmp_path, monkeypatch):
+    """Serialize the resolver and run a sample in a separate Dask worker process."""
+    driver = tmp_path / "driver"
+    driver.mkdir()
+    worker = tmp_path / "worker"
+    sample_id = "L00_S0000000"
+    level = make_level_simulation(DaskSimulation(need_workspace=True))
+
+    # The test conftest adds the package directory, where mlmc/random shadows stdlib random.
+    package_dir = Path(__file__).resolve().parents[1] / "mlmc"
+    monkeypatch.setattr(sys, "path", [entry for entry in sys.path if Path(entry).resolve() != package_dir])
+    with LocalCluster(n_workers=1, threads_per_worker=1, processes=True, dashboard_address=None) as cluster:
+        with Client(cluster) as client:
+            pool = SamplingPoolDask(client, work_dir=str(driver), worker_work_dir=lambda: worker)
+            pool.schedule_sample(level.prepare_samples([sample_id])[0], level)
+            future, _ = pool._sample_to_future[sample_id]
+            future.result(timeout=15)
+            successful, failed, running, _ = pool.get_finished()
+            assert running == 0
+            assert failed == {}
+            assert [entry[0] for entry in successful[0]] == [sample_id]
+
+    assert not list(driver.rglob(sample_id))
+    assert (worker / "output" / "several_successful" / sample_id).is_dir()

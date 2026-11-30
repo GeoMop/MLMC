@@ -40,6 +40,15 @@ Goal 3: implement specific simulations and quantities for estimation of Sobol in
 
 
     
+### Dask worker workdirs (2026-11-27)
+
+1. Test separate driver and worker roots and cover setup, retention,
+   and cwd restoration.
+2. Add an optional worker resolver and retain sample files in the
+   worker task. Preserve driver initialization and accounting.
+3. Run the Dask and sampling-pool regressions and verify the Endorse
+   PBS integration against the local source.
+
 ### Goal 3: Saltelli Schema Simulation And Sobol Quantities
 
 Intent: one MLMC sample represents one full Saltelli row. For `N` parameters
@@ -139,6 +148,15 @@ Open questions:
 
 
 ## AGENT Log
+
+- 2026-11-30: Simplified the Dask worker workdir implementation. Reused
+  MLMC's existing retention helpers, Dask error collection, and driver
+  workspace initialization. Callers supply the driver and worker paths.
+
+- 2026-11-27: Added a Dask worker workdir resolver and worker-side
+  sample retention, with driver accounting kept independent of the
+  workspace. All 14 Dask tests pass, including a spawned worker process
+  with distinct driver and worker roots.
 
 - `2026-06-11`: Applied the agreed HDF scheduled-sample flat-tail fix. HDF scheduled input splitting now converts each `sample[1:]` directly with `np.asarray(..., dtype=float)` and asserts a 1D tail, then reads stored 1D/2D inputs back as `(sample_id, *tail)` for `SampleStorage.coerce_sample_input()`. Verification passed: `PYTHONPATH=venv/lib/python3.12/site-packages:/home/jb/workspace/MLMC MPLCONFIGDIR=/tmp/mplconfig python3.12 -m pytest -c test/pytest.ini test/test_storage.py test/test_saltelli_simulation.py -vv`.
 - `2026-06-11`: Reviewed the Saltelli flattened-tail update and fixed the forwarding path in `SaltelliSchemaSimulation`. The wrapper now converts the incoming tail to a numeric array, reshapes only the Saltelli-owned prefix, and forwards any remaining tail parameters unchanged to the wrapped forward simulation. Updated scheduled-sample coercion/HDF split-load helpers to preserve the new `(sample_id, *tail)` shape while keeping legacy single-input storage working. Added a regression test for forwarding extra parameters through the Saltelli wrapper and updated Saltelli tests to the flattened-tail representation. Verification passed: `PYTHONPATH=venv/lib/python3.12/site-packages:/home/jb/workspace/MLMC MPLCONFIGDIR=/tmp/mplconfig python3.12 -m pytest -c test/pytest.ini test/test_saltelli_simulation.py test/test_storage.py -vv`.
@@ -342,6 +360,11 @@ Open questions:
   only; no tests required.
 
 ## AGENT Questions And Remarks
+
+- 2026-11-27: Four numerical reference assertions in
+  `test/test_sampling_pools.py` fail with identical values on the
+  unmodified baseline and the worker workdir change in the Endorse
+  Python 3.13 environment. Cluster verification remains pending.
 
 - `2026-06-06`: Goal 2 assumes that the Dask client is owned by the caller and
   passed into the pool constructor. `SamplingPoolDask` should not start or stop

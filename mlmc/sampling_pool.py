@@ -315,27 +315,27 @@ class OneProcessPool(SamplingPool):
         level_sim : LevelSimulation
             Simulation instance used to produce the sample.
         """
-        # Record runtime for this level
-        self._save_running_time(level_sim._level_id, running_time)
-
-        # If no error occurred, store successful result
-        if not err_msg:
-            level_queue = self._queues.setdefault(level_sim._level_id, queue.Queue())
-            level_queue.put((sample_id, (result[0], result[1])))
-            # Move successful sample to its permanent directory unless debugging
-            if not self._debug:
-                SamplingPool.move_successful_rm(
-                    sample_id, level_sim, output_dir=self._output_dir, dest_dir=self._successful_dir
-                )
-        else:
-            # If the simulation failed
-            if not level_sim.need_sample_workspace:
-                print(f"Sample {sample_id} error: {err_msg}")
-            else:
+        self._record_result(sample_id, result, err_msg, running_time, level_sim)
+        if err_msg:
+            if level_sim.need_sample_workspace:
                 SamplingPool.move_failed_rm(
                     sample_id, level_sim, output_dir=self._output_dir, dest_dir=SamplingPool.FAILED_DIR
                 )
-            self._failed_queues.setdefault(level_sim._level_id, queue.Queue()).put((sample_id, err_msg))
+            else:
+                print(f"Sample {sample_id} error: {err_msg}")
+        elif not self._debug:
+            SamplingPool.move_successful_rm(
+                sample_id, level_sim, output_dir=self._output_dir, dest_dir=self._successful_dir
+            )
+
+    def _record_result(self, sample_id, result, err_msg, running_time, level_sim):
+        """Record results and timing independently of the sample filesystem."""
+        level_id = level_sim._level_id
+        self._save_running_time(level_id, running_time)
+        if err_msg:
+            self._failed_queues.setdefault(level_id, queue.Queue()).put((sample_id, err_msg))
+        else:
+            self._queues.setdefault(level_id, queue.Queue()).put((sample_id, (result[0], result[1])))
 
     def _save_running_time(self, level_id, running_time):
         """
